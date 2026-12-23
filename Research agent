@@ -1,0 +1,69 @@
+"""The single AI research agent: search tool + LLM + agent + task."""
+import os
+from datetime import date
+
+# Turn off CrewAI telemetry and tracing prompts (must be set before importing crewai)
+os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
+os.environ["CREWAI_TRACING_ENABLED"] = "false"
+
+from crewai import LLM, Agent, Crew, Process, Task
+from crewai.tools import tool
+from ddgs import DDGS
+
+
+@tool("Web Search")
+def web_search(query: str) -> str:
+    """Search the web for a short query. Returns titles, links and summaries."""
+    try:
+        results = DDGS().text(query, max_results=4)
+    except Exception as error:
+        return f"Search failed: {error}. Try a shorter, different query."
+
+    # Keep results short so we stay inside Groq's free token limit
+    return "\n\n".join(
+        f"Title: {r['title']}\nURL: {r['href']}\nSummary: {r['body'][:300]}"
+        for r in results
+    ) or "No results found."
+
+
+def run_research(topic: str, api_key: str) -> str:
+    llm = LLM(
+        model="groq/openai/gpt-oss-120b",  # "groq/" = provider, the rest = model name
+        api_key=api_key,
+        temperature=0.3,
+        max_tokens=3000,
+        reasoning_effort="low",
+    )
+
+    web_search.max_usage_count = 3  # at most 3 searches per report
+    web_search.current_usage_count = 0
+
+    researcher = Agent(
+        role="Research Analyst",
+        goal="Write accurate, clear research reports based on web sources",
+        backstory="You are a careful researcher. You never invent facts or links.",
+        tools=[web_search],
+        llm=llm,
+        max_iter=6,
+        max_rpm=10,
+        allow_delegation=False,
+        verbose=True,
+    )
+
+    task = Task(
+        description=(
+            "Today is {today}. Research this topic: {topic}\n"
+            "Use the Web Search tool 2 or 3 times with different short queries. "
+            "Use only information and URLs found in the search results. "
+            "If the sources are weak or search fails, say so clearly."
+        ),
+        expected_output=(
+            "A Markdown report of about 600-800 words with these sections: "
+            "Title, Summary, Key Findings, Challenges, Conclusion, Sources (with URLs)."
+        ),
+        agent=researcher,
+    )
+
+    crew = Crew(agents=[researcher], tasks=[task], process=Process.sequential)
+    result = crew.kickoff(inputs={"topic": topic, "today": date.today().isoformat()})
+    return result.raw
